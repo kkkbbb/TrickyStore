@@ -155,6 +155,26 @@ object Config {
         ps?.any { it in proxyPackages }
     }.onFailure { Logger.e("failed to get packages", it) }.getOrNull() ?: false
 
+    fun packagesForUid(callingUid: Int): Array<String> = kotlin.runCatching {
+        getPm()?.getPackagesForUid(callingUid) ?: emptyArray()
+    }.onFailure { Logger.e("failed to get packages for uid=$callingUid", it) }
+        .getOrDefault(emptyArray())
+
+    fun matchesAnyTarget(callingUid: Int): Boolean {
+        val ps = packagesForUid(callingUid)
+        return ps.any { it in hackPackages || it in generatePackages || it in proxyPackages }
+    }
+
+    fun describeTargets(callingUid: Int): String {
+        val ps = packagesForUid(callingUid)
+        val packageText = if (ps.isEmpty()) "[]" else ps.joinToString(prefix = "[", postfix = "]")
+        val hack = ps.any { it in hackPackages }
+        val generate = ps.any { it in generatePackages }
+        val proxy = ProxyClient.baseUrl != null && ps.any { it in proxyPackages }
+        val proxyConfigured = ProxyClient.baseUrl != null
+        return "packages=$packageText hack=$hack generate=$generate proxy=$proxy proxyConfigured=$proxyConfigured"
+    }
+
     fun getProxyPackageName(callingUid: Int): String? = kotlin.runCatching {
         val ps = getPm()?.getPackagesForUid(callingUid) ?: return null
         ps.firstOrNull { it in proxyPackages }
