@@ -21,6 +21,7 @@ import java.security.KeyPair
 import java.security.MessageDigest
 import java.security.cert.Certificate
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 class SecurityLevelInterceptor(
     private val original: IKeystoreSecurityLevel,
@@ -32,9 +33,13 @@ class SecurityLevelInterceptor(
         private val createOperationTransaction by lazy {
             getTransactCode(IKeystoreSecurityLevel.Stub::class.java, "createOperation")
         }
+        private const val DOMAIN_KEY_ID = 4
         private val keys = ConcurrentHashMap<Key, Info>()
         // Maps local key alias → proxy alias for proxy-generated keys
         private val proxyAliases = ConcurrentHashMap<Key, ProxyKeyInfo>()
+        private val proxyKeyIds = ConcurrentHashMap<KeyId, ProxyKeyInfo>()
+        private val nextProxyKeyId = AtomicLong(System.currentTimeMillis() shl 16)
+        private val loggedTransactions = ConcurrentHashMap.newKeySet<String>()
 
         fun getKeyResponse(uid: Int, alias: String): KeyEntryResponse? =
             keys[Key(uid, alias)]?.response
@@ -46,7 +51,9 @@ class SecurityLevelInterceptor(
             proxyAliases.containsKey(Key(uid, alias)) || Config.getProxyAlias(uid, alias) != null
 
         fun removeProxyKey(uid: Int, alias: String): Boolean {
-            val removedMemory = proxyAliases.remove(Key(uid, alias)) != null
+            val removed = proxyAliases.remove(Key(uid, alias))
+            if (removed != null) proxyKeyIds.remove(KeyId(uid, removed.keyId))
+            val removedMemory = removed != null
             val removedPersisted = Config.removeProxyAlias(uid, alias)
             return removedMemory || removedPersisted
         }
@@ -56,8 +63,21 @@ class SecurityLevelInterceptor(
     }
 
     data class Key(val uid: Int, val alias: String)
+    data class KeyId(val uid: Int, val keyId: Long)
     data class Info(val keyPair: KeyPair, val response: KeyEntryResponse)
-    data class ProxyKeyInfo(val proxyAlias: String, val response: KeyEntryResponse)
+    data class ProxyKeyInfo(
+        val localAlias: String,
+        val proxyAlias: String,
+        val keyId: Long,
+        val response: KeyEntryResponse
+    )
+
+    init {
+        Logger.i(
+            "security level interceptor level=$level generateKeyCode=$generateKeyTransaction " +
+                "createOperationCode=$createOperationTransaction"
+        )
+    }
 
     override fun onPreTransact(
         target: IBinder,
@@ -67,6 +87,16 @@ class SecurityLevelInterceptor(
         callingPid: Int,
         data: Parcel
     ): Result {
+        if (code == generateKeyTransaction || Config.matchesAnyTarget(callingUid)) {
+            val logKey = "$level:$callingUid:$code"
+            if (loggedTransactions.add(logKey)) {
+                Logger.i(
+                    "securityLevel transact level=$level code=$code flags=$flags uid=$callingUid " +
+                        "pid=$callingPid dataSz=${data.dataSize()} ${Config.describeTargets(callingUid)} " +
+                        "generateKeyCode=$generateKeyTransaction createOperationCode=$createOperationTransaction"
+                )
+            }
+        }
         if (code == generateKeyTransaction) {
             // Proxy mode takes priority
             if (Config.needProxy(callingUid)) {
@@ -83,11 +113,19 @@ class SecurityLevelInterceptor(
     }
 
     private fun handleProxyGenerateKey(callingUid: Int, callingPid: Int, data: Parcel): Result {
-        Logger.i("intercept proxy key gen uid=$callingUid pid=$callingPid")
+        Logger.i("intercept proxy key gen uid=$callingUid pid=$callingPid ${Config.describeTargets(callingUid)}")
         kotlin.runCatching {
             data.enforceInterface(IKeystoreSecurityLevel.DESCRIPTOR)
             val keyDescriptor =
                 data.readTypedObject(KeyDescriptor.CREATOR) ?: return@runCatching
+            val localAlias = keyDescriptor.alias
+            if (localAlias.isNullOrBlank()) {
+                Logger.i(
+                    "proxy generateKey skip: empty alias uid=$callingUid " +
+                        describeDescriptor(keyDescriptor)
+                )
+                return@runCatching
+            }
             val attestationKeyDescriptor = data.readTypedObject(KeyDescriptor.CREATOR)
             val params = data.createTypedArray(KeyParameter.CREATOR)!!
             val aFlags = data.readInt()
@@ -101,11 +139,34 @@ class SecurityLevelInterceptor(
                     break
                 }
             }
-            if (challenge == null) return@runCatching // Not an attestation request
+            Logger.i(
+                "proxy generateKey parsed uid=$callingUid alias=$localAlias " +
+                    "params=${params.size} hasChallenge=${challenge != null} " +
+                    describeDescriptor(keyDescriptor)
+            )
+            if (challenge == null) {
+                Logger.i("proxy generateKey skip: no attestation challenge uid=$callingUid alias=$localAlias")
+                return@runCatching // Not an attestation request
+            }
+            if (challenge.size > 128) {
+                Logger.i(
+                    "proxy generateKey skip: oversized attestation challenge " +
+                        "uid=$callingUid alias=$localAlias len=${challenge.size}"
+                )
+                return@runCatching
+            }
 
             // Get target package info
-            val packageName = Config.getProxyPackageName(callingUid) ?: return@runCatching
-            val pm = Config.getPm() ?: return@runCatching
+            val packageName = Config.getProxyPackageName(callingUid)
+            if (packageName == null) {
+                Logger.i("proxy generateKey skip: no proxy target package for uid=$callingUid ${Config.describeTargets(callingUid)}")
+                return@runCatching
+            }
+            val pm = Config.getPm()
+            if (pm == null) {
+                Logger.i("proxy generateKey skip: package manager unavailable uid=$callingUid")
+                return@runCatching
+            }
             @Suppress("DEPRECATION")
             val pkgInfo = pm.getPackageInfoCompat(
                 packageName, android.content.pm.PackageManager.GET_SIGNATURES.toLong(),
@@ -186,9 +247,12 @@ class SecurityLevelInterceptor(
             metadata.keySecurityLevel = level
             metadata.certificate = result.leafCert
             metadata.certificateChain = result.certChain
+            val proxyKeyId = nextProxyKeyId.getAndIncrement()
             val d = KeyDescriptor()
-            d.domain = keyDescriptor.domain
-            d.nspace = keyDescriptor.nspace
+            d.domain = DOMAIN_KEY_ID
+            d.nspace = proxyKeyId
+            d.alias = null
+            d.blob = null
             metadata.key = d
             metadata.authorizations = buildAuthorizationsFromParams(params)
 
@@ -196,9 +260,11 @@ class SecurityLevelInterceptor(
             response.metadata = metadata
             response.iSecurityLevel = original
 
-            proxyAliases[Key(callingUid, keyDescriptor.alias)] =
-                ProxyKeyInfo(result.alias, response)
-            Config.putProxyAlias(callingUid, keyDescriptor.alias, result.alias)
+            val proxyInfo = ProxyKeyInfo(localAlias, result.alias, proxyKeyId, response)
+            proxyAliases[Key(callingUid, localAlias)] = proxyInfo
+            proxyKeyIds[KeyId(callingUid, proxyKeyId)] = proxyInfo
+            Config.putProxyAlias(callingUid, localAlias, result.alias)
+            Logger.i("proxy key mapped uid=$callingUid alias=$localAlias keyId=$proxyKeyId proxyAlias=${result.alias}")
 
             val p = Parcel.obtain()
             p.writeNoException()
@@ -247,12 +313,29 @@ class SecurityLevelInterceptor(
             val params = data.createTypedArray(KeyParameter.CREATOR)!!
             // val forced = data.readInt() != 0
 
-            val alias = keyDescriptor.alias ?: return@runCatching
-            val key = Key(callingUid, alias)
+            val alias = keyDescriptor.alias
+            val proxyInfo = if (!alias.isNullOrBlank()) {
+                proxyAliases[Key(callingUid, alias)]
+            } else if (keyDescriptor.domain == DOMAIN_KEY_ID) {
+                proxyKeyIds[KeyId(callingUid, keyDescriptor.nspace)]
+            } else {
+                null
+            }
+            if (proxyInfo == null) {
+                if (Config.needProxy(callingUid)) {
+                    Logger.i(
+                        "proxy createOperation skip: no proxy key uid=$callingUid " +
+                            describeDescriptor(keyDescriptor)
+                    )
+                }
+                return@runCatching
+            }
 
-            val proxyInfo = proxyAliases[key] ?: return@runCatching
-
-            Logger.i("intercept createOperation for proxy key uid=$callingUid alias=$alias")
+            Logger.i(
+                "intercept createOperation for proxy key uid=$callingUid " +
+                    "alias=${proxyInfo.localAlias} keyId=${proxyInfo.keyId} " +
+                    describeDescriptor(keyDescriptor)
+            )
 
             val paramEntries = params.mapNotNull { keyParamToEntry(it) }
             val opId = ProxyClient.createOperation(proxyInfo.proxyAlias, paramEntries)
@@ -263,8 +346,9 @@ class SecurityLevelInterceptor(
 
             val response = CreateOperationResponse()
             response.iOperation = operationBinder
-            response.operationChallenge = 0
-            response.outParams = null
+            response.operationChallenge = null
+            response.parameters = null
+            response.upgradedBlob = null
 
             val p = Parcel.obtain()
             p.writeNoException()
@@ -275,6 +359,21 @@ class SecurityLevelInterceptor(
         }
         return Skip
     }
+
+    private fun describeDescriptor(d: KeyDescriptor): String {
+        val blob = d.blob
+        val blobText = if (blob == null) {
+            "null"
+        } else {
+            "${blob.size}:${sha256Hex(blob).take(12)}"
+        }
+        return "descriptor(domain=${d.domain}, nspace=${d.nspace}, alias=${d.alias}, blob=$blobText)"
+    }
+
+    private fun sha256Hex(data: ByteArray): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(data)
+            .joinToString("") { "%02x".format(it) }
 
     @OptIn(ExperimentalStdlibApi::class)
     private fun keyParamToEntry(kp: KeyParameter): ProxyClient.ParamEntry? {
@@ -365,6 +464,8 @@ class SecurityLevelInterceptor(
         val d = KeyDescriptor()
         d.domain = descriptor.domain
         d.nspace = descriptor.nspace
+        d.alias = descriptor.alias
+        d.blob = descriptor.blob
         metadata.key = d
         val authorizations = ArrayList<Authorization>()
         var a: Authorization

@@ -1,16 +1,15 @@
 package android.system.keystore2;
 
-import android.hardware.security.keymint.KeyParameter;
-import android.os.IBinder;
 import android.os.Parcel;
 import android.os.Parcelable;
 
 import androidx.annotation.NonNull;
 
 public class CreateOperationResponse implements Parcelable {
-    public IBinder iOperation;
-    public long operationChallenge = 0;
-    public KeyParameter[] outParams;
+    public IKeystoreOperation iOperation;
+    public OperationChallenge operationChallenge;
+    public KeyParameters parameters;
+    public byte[] upgradedBlob;
 
     public static final Creator<CreateOperationResponse> CREATOR = new Creator<CreateOperationResponse>() {
         @Override
